@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Tapet
+Comment=Lightweight wallpaper picker and setter
+Exec=tapet pick
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Type=Application
+Categories=Utility;GTK;
