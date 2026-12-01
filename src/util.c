@@ -7,6 +7,7 @@
 static char wpdir[4096];
 static char cfgpath[4096];
 static char cfgdir[4096];
+static char sockpath[4096];
 
 void tapet_ensure_dirs(void) {
   const char *home = g_get_home_dir();
@@ -18,6 +19,7 @@ void tapet_ensure_dirs(void) {
 }
 const char *tapet_wallpaper_dir(void) { if (!wpdir[0]) tapet_ensure_dirs(); return wpdir; }
 const char *tapet_config_path(void) { if (!cfgpath[0]) tapet_ensure_dirs(); return cfgpath; }
+const char *tapet_socket_path(void) { if(!sockpath[0]) g_snprintf(sockpath,sizeof(sockpath),"/run/user/%d/tapet.sock", getuid()); return sockpath; }
 char *tapet_load_current(void) {
   gchar *data=NULL; gsize len=0;
   if (g_file_get_contents(tapet_config_path(), &data, &len, NULL)) {

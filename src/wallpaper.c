@@ -5,17 +5,24 @@
 #include <gst/gst.h>
 #include <gst/video/videooverlay.h>
 #include <gdk/gdk.h>
+#include <gio/gio.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
+typedef enum { TR_FADE=0, TR_SLIDE_L, TR_SLIDE_R, TR_ZOOM, TR_N } TrType;
 typedef struct {
   GtkWindow *win;
   GtkOverlay *overlay;
-  GtkPicture *old_pic;
-  GtkPicture *pic;
+  GtkWidget *old_w;
+  GtkWidget *cur_w;
   GtkWidget *video_widget;
   GstElement *playbin;
   char *current;
-  guint fade_tick;
-  double fade;
+  guint tick;
+  gint64 start_us;
+  double dur;
+  TrType type;
 } TapetWall;
 
 static TapetWall W;
@@ -27,7 +34,7 @@ static void stop_video(void) {
     W.playbin = NULL;
   }
   if (W.video_widget) {
-    gtk_overlay_set_child(W.overlay, NULL);
+    gtk_overlay_remove_overlay(W.overlay, W.video_widget);
     W.video_widget = NULL;
   }
 }
@@ -91,11 +98,13 @@ static void set_image(const char *path, gboolean animate) {
   start_fade(p, animate);
 }
 
-static void set_video(const char *path) {
-  stop_video();
+static void clear_pics(void){
   if (W.old_pic) { gtk_overlay_remove_overlay(W.overlay, GTK_WIDGET(W.old_pic)); W.old_pic=NULL; }
   if (W.pic) { gtk_overlay_remove_overlay(W.overlay, GTK_WIDGET(W.pic)); W.pic=NULL; }
-  W.video_widget = gtk_picture_new(); /* placeholder container */
+}
+static void set_video(const char *path) {
+  stop_video();
+  clear_pics();
   gtk_widget_set_hexpand(W.video_widget, TRUE);
   gtk_widget_set_vexpand(W.video_widget, TRUE);
 
@@ -114,7 +123,7 @@ static void set_video(const char *path) {
   gtk_widget_set_hexpand(sinkw, TRUE);
   gtk_widget_set_vexpand(sinkw, TRUE);
   W.video_widget = sinkw;
-  gtk_overlay_set_child(W.overlay, W.video_widget);
+  gtk_overlay_add_overlay(W.overlay, W.video_widget);
   GstBus *bus = gst_element_get_bus(W.playbin);
   gst_bus_add_watch(bus, bus_cb, NULL);
   gst_object_unref(bus);
@@ -129,6 +138,55 @@ void tapet_wallpaper_set(const char *path, gboolean animate) {
   else if (tapet_is_video(path)) set_video(path);
 }
 
+
+
+static gboolean on_ipc_in(GIOChannel *ch, GIOCondition cond, gpointer u) {
+  (void)u;
+  int fd = g_io_channel_unix_get_fd(ch);
+  if (cond & G_IO_IN) {
+    char buf[4096]; ssize_t n = read(fd, buf, sizeof(buf)-1);
+    if (n > 0) {
+      buf[n]=0; g_strstrip(buf);
+      g_printerr("tapet ipc: %s\n", buf);
+      if (g_str_has_prefix(buf, "set ")) tapet_wallpaper_set(buf+4, TRUE);
+    }
+  }
+  g_io_channel_shutdown(ch, FALSE, NULL); g_io_channel_unref(ch);
+  return FALSE;
+}
+static gboolean on_ipc_accept(GIOChannel *ch, GIOCondition cond, gpointer u) {
+  (void)cond;(void)u;
+  int fd = g_io_channel_unix_get_fd(ch);
+  int cfd = accept(fd, NULL, NULL);
+  if (cfd < 0) return TRUE;
+  GIOChannel *cch = g_io_channel_unix_new(cfd);
+  g_io_channel_set_encoding(cch, NULL, NULL);
+  g_io_channel_set_close_on_unref(cch, TRUE);
+  g_io_add_watch(cch, G_IO_IN|G_IO_HUP|G_IO_ERR, on_ipc_in, NULL);
+  return TRUE;
+}
+void tapet_ipc_start(void) {
+  const char *sp = tapet_socket_path();
+  unlink(sp);
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return;
+  struct sockaddr_un a; memset(&a,0,sizeof(a)); a.sun_family=AF_UNIX;
+  g_strlcpy(a.sun_path, sp, sizeof(a.sun_path));
+  if (bind(fd, (struct sockaddr*)&a, sizeof(a))<0 || listen(fd, 8)<0) { close(fd); return; }
+  GIOChannel *ch = g_io_channel_unix_new(fd);
+  g_io_channel_set_close_on_unref(ch, TRUE);
+  g_io_add_watch(ch, G_IO_IN, on_ipc_accept, NULL);
+}
+int tapet_ipc_send_set(const char *path) {
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  struct sockaddr_un a; memset(&a,0,sizeof(a)); a.sun_family=AF_UNIX;
+  g_strlcpy(a.sun_path, tapet_socket_path(), sizeof(a.sun_path));
+  if (connect(fd,(struct sockaddr*)&a,sizeof(a))<0) { close(fd); return -1; }
+  char buf[4096]; g_snprintf(buf,sizeof(buf),"set %s", path);
+  write(fd, buf, strlen(buf));
+  close(fd); return 0;
+}
 void tapet_wallpaper_init(GtkApplication *app) {
   W.win = GTK_WINDOW(gtk_application_window_new(app));
   gtk_layer_init_for_window(W.win);
@@ -141,10 +199,12 @@ void tapet_wallpaper_init(GtkApplication *app) {
   gtk_layer_set_keyboard_mode(W.win, GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
   W.overlay = GTK_OVERLAY(gtk_overlay_new());
   gtk_window_set_child(W.win, GTK_WIDGET(W.overlay));
+  GtkWidget *base = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+  gtk_overlay_set_child(W.overlay, base);
   W.pic = GTK_PICTURE(gtk_picture_new());
   gtk_picture_set_content_fit(W.pic, GTK_CONTENT_FIT_COVER);
   gtk_widget_set_hexpand(GTK_WIDGET(W.pic), TRUE);
   gtk_widget_set_vexpand(GTK_WIDGET(W.pic), TRUE);
-  gtk_overlay_set_child(W.overlay, GTK_WIDGET(W.pic));
+  gtk_overlay_add_overlay(W.overlay, GTK_WIDGET(W.pic));
   gtk_window_present(W.win);
 }
